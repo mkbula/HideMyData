@@ -70,6 +70,7 @@ final class PDFRedactor {
         return cache
     }()
     private var detectionTask: Task<Void, Never>?
+    private static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
 
     var statusText: String {
         switch phase {
@@ -246,30 +247,37 @@ final class PDFRedactor {
     }
 
     private func ocrText(for page: PDFPage) async -> OCRPage? {
-        guard let cg = renderPageToCGImage(page, scale: 2) else { return nil }
-        return try? await OCREngine.recognize(cg)
+        guard let cg = renderUnrotated(page, scale: 2), let upright = PageFrame(page).upright(cg) else { return nil }
+        return try? await OCREngine.recognize(upright)
     }
 
-    private func renderPageToCGImage(_ page: PDFPage, scale: CGFloat) -> CGImage? {
-        let pageBounds = page.bounds(for: .mediaBox)
-        let pixelWidth = Int(pageBounds.width * scale)
-        let pixelHeight = Int(pageBounds.height * scale)
+    /// Draws the page as if it had no rotation, without our own redaction boxes, so pixels map directly to page coordinates.
+    private func renderUnrotated(_ page: PDFPage, scale: CGFloat) -> CGImage? {
+        let pageBounds = page.bounds(for: .cropBox)
+        let maxDimension: CGFloat = 4096
+        let effectiveScale = min(scale, maxDimension / max(pageBounds.width, pageBounds.height, 1))
+        let pixelWidth = Int(pageBounds.width * effectiveScale)
+        let pixelHeight = Int(pageBounds.height * effectiveScale)
         guard pixelWidth > 0, pixelHeight > 0 else { return nil }
 
         let detached = redactionAnnotations.filter { $0.page === page }.map { $0.annotation }
         for ann in detached { page.removeAnnotation(ann) }
-        defer { for ann in detached { page.addAnnotation(ann) } }
+        let rotation = page.rotation
+        if rotation != 0 { page.rotation = 0 }
+        defer {
+            if rotation != 0 { page.rotation = rotation }
+            for ann in detached { page.addAnnotation(ann) }
+        }
 
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
         guard let ctx = CGContext(
             data: nil, width: pixelWidth, height: pixelHeight,
-            bitsPerComponent: 8, bytesPerRow: 0, space: colorSpace,
+            bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else { return nil }
         ctx.setFillColor(NSColor.white.cgColor)
         ctx.fill(CGRect(x: 0, y: 0, width: pixelWidth, height: pixelHeight))
-        ctx.scaleBy(x: scale, y: scale)
-        page.draw(with: .mediaBox, to: ctx)
+        ctx.scaleBy(x: effectiveScale, y: effectiveScale)
+        page.draw(with: .cropBox, to: ctx)
         return ctx.makeImage()
     }
 
@@ -290,7 +298,7 @@ final class PDFRedactor {
             let blurAnn = BlurRedactionAnnotation(bounds: padded, forType: .square, withProperties: nil)
             blurAnn.border = nil
             blurAnn.blurredPageImage = blurredImage(for: page)
-            blurAnn.pageMediaBoxRect = page.bounds(for: .mediaBox)
+            blurAnn.pageMediaBoxRect = page.bounds(for: .cropBox)
             ann = blurAnn
         }
         page.addAnnotation(ann)
@@ -363,15 +371,8 @@ final class PDFRedactor {
 
         case .ocr(let ocrPage):
             let normRects = ocrPage.normalizedBoxes(start: span.start, end: span.end)
-            let pageBounds = page.bounds(for: .mediaBox)
-            return normRects.map { norm in
-                CGRect(
-                    x: norm.minX * pageBounds.width,
-                    y: norm.minY * pageBounds.height,
-                    width: norm.width * pageBounds.width,
-                    height: norm.height * pageBounds.height
-                )
-            }
+            let frame = PageFrame(page)
+            return normRects.map(frame.pageRect(fromDisplay:))
         }
     }
 
@@ -409,7 +410,7 @@ final class PDFRedactor {
 
     private func rectsViaOCRFallback(for spans: [DetectedSpan], on page: PDFPage) async -> [(CGRect, DetectedSpan)] {
         guard let ocrPage = await ocrText(for: page), !ocrPage.combinedText.isEmpty else { return [] }
-        let pageBounds = page.bounds(for: .mediaBox)
+        let frame = PageFrame(page)
         let text = ocrPage.combinedText
         var results: [(CGRect, DetectedSpan)] = []
         for span in spans where !span.text.isEmpty {
@@ -418,12 +419,7 @@ final class PDFRedactor {
                 let s = text.distance(from: text.startIndex, to: r.lowerBound)
                 let e = text.distance(from: text.startIndex, to: r.upperBound)
                 for norm in ocrPage.normalizedBoxes(start: s, end: e) {
-                    results.append((CGRect(
-                        x: norm.minX * pageBounds.width,
-                        y: norm.minY * pageBounds.height,
-                        width: norm.width * pageBounds.width,
-                        height: norm.height * pageBounds.height
-                    ), span))
+                    results.append((frame.pageRect(fromDisplay: norm), span))
                 }
                 searchStart = r.upperBound
             }
@@ -436,33 +432,7 @@ final class PDFRedactor {
     private func blurredImage(for page: PDFPage) -> CGImage? {
         if let cached = blurCache.object(forKey: page) { return cached }
 
-        let pageBounds = page.bounds(for: .mediaBox)
-        let scale: CGFloat = 2.0
-        let pixelWidth = Int(pageBounds.width * scale)
-        let pixelHeight = Int(pageBounds.height * scale)
-        guard pixelWidth > 0, pixelHeight > 0 else { return nil }
-
-        let detached = redactionAnnotations.filter { $0.page === page }.map { $0.annotation }
-        for ann in detached { page.removeAnnotation(ann) }
-        defer { for ann in detached { page.addAnnotation(ann) } }
-
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        guard let ctx = CGContext(
-            data: nil,
-            width: pixelWidth,
-            height: pixelHeight,
-            bitsPerComponent: 8,
-            bytesPerRow: 0,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else { return nil }
-
-        ctx.setFillColor(NSColor.white.cgColor)
-        ctx.fill(CGRect(x: 0, y: 0, width: pixelWidth, height: pixelHeight))
-        ctx.scaleBy(x: scale, y: scale)
-        page.draw(with: .mediaBox, to: ctx)
-
-        guard let sharpCG = ctx.makeImage() else { return nil }
+        guard let sharpCG = renderUnrotated(page, scale: 2) else { return nil }
         guard let blurred = gaussianBlurred(sharpCG) else { return nil }
 
         blurCache.setObject(blurred, forKey: page)
@@ -475,8 +445,7 @@ final class PDFRedactor {
         blur.inputImage = sharpCI
         blur.radius = Float(min(sharp.width, sharp.height)) * 0.02
         guard let blurredCI = blur.outputImage?.cropped(to: sharpCI.extent) else { return nil }
-        let ciContext = CIContext(options: [.useSoftwareRenderer: false])
-        return ciContext.createCGImage(blurredCI, from: blurredCI.extent)
+        return Self.ciContext.createCGImage(blurredCI, from: blurredCI.extent)
     }
 
     // MARK: - True (rasterized) save
@@ -508,37 +477,27 @@ final class PDFRedactor {
     }
 
     private func bakedPage(_ page: PDFPage, rects: [CGRect], style: RedactionStyle) -> PDFPage? {
-        let pageBounds = page.bounds(for: .mediaBox)
+        let pageBounds = page.bounds(for: .cropBox)
         let scale: CGFloat = 2.0
-        let pixelWidth = Int(pageBounds.width * scale)
-        let pixelHeight = Int(pageBounds.height * scale)
-        guard pixelWidth > 0, pixelHeight > 0 else { return nil }
-
-        let detached = redactionAnnotations.filter { $0.page === page }.map { $0.annotation }
-        for ann in detached { page.removeAnnotation(ann) }
-        defer { for ann in detached { page.addAnnotation(ann) } }
-
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let sharp = renderUnrotated(page, scale: scale) else { return nil }
+        let pixelWidth = sharp.width
+        let pixelHeight = sharp.height
+        let scaleX = CGFloat(pixelWidth) / max(pageBounds.width, 1)
+        let scaleY = CGFloat(pixelHeight) / max(pageBounds.height, 1)
         guard let ctx = CGContext(
             data: nil,
             width: pixelWidth,
             height: pixelHeight,
             bitsPerComponent: 8,
             bytesPerRow: 0,
-            space: colorSpace,
+            space: CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else { return nil }
-
-        ctx.setFillColor(NSColor.white.cgColor)
-        ctx.fill(CGRect(x: 0, y: 0, width: pixelWidth, height: pixelHeight))
-        ctx.saveGState()
-        ctx.scaleBy(x: scale, y: scale)
-        page.draw(with: .mediaBox, to: ctx)
-        ctx.restoreGState()
+        ctx.draw(sharp, in: CGRect(x: 0, y: 0, width: pixelWidth, height: pixelHeight))
 
         let pixelRects: [CGRect] = rects.map { r in
-            CGRect(x: r.minX * scale, y: r.minY * scale,
-                   width: r.width * scale, height: r.height * scale)
+            CGRect(x: (r.minX - pageBounds.minX) * scaleX, y: (r.minY - pageBounds.minY) * scaleY,
+                   width: r.width * scaleX, height: r.height * scaleY)
                 .insetBy(dx: -2, dy: -2)
         }
 
@@ -548,8 +507,7 @@ final class PDFRedactor {
             for r in pixelRects { ctx.fill(r) }
 
         case .blur:
-            guard let sharpCG = ctx.makeImage() else { return nil }
-            guard let blurredCG = gaussianBlurred(sharpCG) else { return nil }
+            guard let blurredCG = gaussianBlurred(sharp) else { return nil }
 
             for r in pixelRects {
                 ctx.saveGState()
@@ -561,7 +519,9 @@ final class PDFRedactor {
 
         guard let finalCG = ctx.makeImage() else { return nil }
         let image = NSImage(cgImage: finalCG, size: pageBounds.size)
-        return PDFPage(image: image)
+        let baked = PDFPage(image: image)
+        baked?.rotation = page.rotation
+        return baked
     }
 
     private func suggestedSaveName() -> String {
