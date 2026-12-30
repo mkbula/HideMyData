@@ -7,7 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
-		0577AA1F653021F9CC2B966E /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = 63F7FE88E8ED1B5CC40576DA /* Sparkle */; };
+		0577AA1F653021F9CC2B966E /* MLX in Frameworks */ = {isa = PBXBuildFile; productRef = 24CD94C499FE8010B6D0171D /* MLX */; };
 		0674E494C4846F884B583FE2 /* ExportOptions.swift in Sources */ = {isa = PBXBuildFile; fileRef = E09D912BEB75B1C5145E3548 /* ExportOptions.swift */; };
 		1066B4CD114E05EC1ACA8166 /* BlackRedactionAnnotation.swift in Sources */ = {isa = PBXBuildFile; fileRef = E4031A729053A3FF3DDAC497 /* BlackRedactionAnnotation.swift */; };
 		1632A8901BD1E3281D4576EE /* OCREngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51501230D5992057C9F93B29 /* OCREngine.swift */; };
@@ -26,6 +26,7 @@
 		7697CD1FE13A8A7E747999ED /* MainView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 252B40872BB8CAC016980CB3 /* MainView.swift */; };
 		77C48B7B1768AF87E7EDD1D1 /* HideMyDataApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7FD9BFDBDCC4E109D5B64106 /* HideMyDataApp.swift */; };
 		791E0D214B37454D0C53C54B /* ModelDownloader.swift in Sources */ = {isa = PBXBuildFile; fileRef = 90F9F75F8D210057CB761037 /* ModelDownloader.swift */; };
+		7B00014B2DF6208903532999 /* TextChunker.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2E4B3E203619676C5113020E /* TextChunker.swift */; };
 		83125740A6A797A267B10207 /* BlurRedactionAnnotation.swift in Sources */ = {isa = PBXBuildFile; fileRef = C819461B0327B9629B1868A7 /* BlurRedactionAnnotation.swift */; };
 		8C6A17560A2EB7C167A9D4A5 /* FloatingToolbar.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0572FBC7FD03606ED07D2281 /* FloatingToolbar.swift */; };
 		8C85EA4C7B3EE4C6C90E33C8 /* RedactionStyle+UI.swift in Sources */ = {isa = PBXBuildFile; fileRef = C42BC2F0B92D079C8823A274 /* RedactionStyle+UI.swift */; };
@@ -37,6 +38,7 @@
 		C081DB16350FBC68C5C87DCF /* EmptyState.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1961AA505DD736EB4EFC30AF /* EmptyState.swift */; };
 		C2B60EAD7198A9F2560DF1E1 /* PDFKitView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E3294B05CF992F5592F0190 /* PDFKitView.swift */; };
 		D25FB8DB4C0CD668030D979C /* patterns.json in Resources */ = {isa = PBXBuildFile; fileRef = 4E53332C7DAD6261578813D1 /* patterns.json */; };
+		D9100A7697EA0C4E6B83B451 /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = 63F7FE88E8ED1B5CC40576DA /* Sparkle */; };
 		DD4251E23DB1C311CAD95FA9 /* PIIDetector.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5682A395E7604FC095E7FB84 /* PIIDetector.swift */; };
 		E5DB15C9679B31161C520231 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 663CD89A7239649CB385B317 /* Assets.xcassets */; };
 		E84CA8B2D16341EE72CFB7C5 /* ImageDocumentSurface.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1AA1FC025034419BA2801F30 /* ImageDocumentSurface.swift */; };
@@ -54,6 +56,7 @@
 		1961AA505DD736EB4EFC30AF /* EmptyState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EmptyState.swift; sourceTree = "<group>"; };
 		1AA1FC025034419BA2801F30 /* ImageDocumentSurface.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImageDocumentSurface.swift; sourceTree = "<group>"; };
 		252B40872BB8CAC016980CB3 /* MainView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainView.swift; sourceTree = "<group>"; };
+		2E4B3E203619676C5113020E /* TextChunker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TextChunker.swift; sourceTree = "<group>"; };
 		3869EEB40A00C03732A0D344 /* PDFRedactor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PDFRedactor.swift; sourceTree = "<group>"; };
 		39CD590ED07A7F3BFD6FC744 /* OCRNormalizer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OCRNormalizer.swift; sourceTree = "<group>"; };
 		4028561AA48A51B1407E0FF1 /* AmbientBackdrop.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AmbientBackdrop.swift; sourceTree = "<group>"; };
@@ -94,7 +97,8 @@
 			buildActionMask = 2147483647;
 			files = (
 				F137F982BC0E77C4E472E504 /* OpenMedKit in Frameworks */,
-				0577AA1F653021F9CC2B966E /* Sparkle in Frameworks */,
+				0577AA1F653021F9CC2B966E /* MLX in Frameworks */,
+				D9100A7697EA0C4E6B83B451 /* Sparkle in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -178,6 +182,7 @@
 				5682A395E7604FC095E7FB84 /* PIIDetector.swift */,
 				08435884DD0FB255AC929867 /* RecentsStore.swift */,
 				88EEB30406060F66DDB8CCFB /* UpdaterModel.swift */,
+				E3BC175E742FEEBA4BB69F28 /* Detection */,
 				405F6E1491A99DCC488D7F1F /* Models */,
 				35807631139BB6E1B7462B77 /* Views */,
 			);
@@ -217,6 +222,14 @@
 			path = Status;
 			sourceTree = "<group>";
 		};
+		E3BC175E742FEEBA4BB69F28 /* Detection */ = {
+			isa = PBXGroup;
+			children = (
+				2E4B3E203619676C5113020E /* TextChunker.swift */,
+			);
+			path = Detection;
+			sourceTree = "<group>";
+		};
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
@@ -235,6 +248,7 @@
 			name = HideMyData;
 			packageProductDependencies = (
 				F7409CFE2E2D83AA08D8E076 /* OpenMedKit */,
+				24CD94C499FE8010B6D0171D /* MLX */,
 				63F7FE88E8ED1B5CC40576DA /* Sparkle */,
 			);
 			productName = HideMyData;
@@ -267,6 +281,7 @@
 			packageReferences = (
 				3E35E75C5FA34956A94714F7 /* XCRemoteSwiftPackageReference "openmed" */,
 				888EAF2248386707F1E66476 /* XCRemoteSwiftPackageReference "Sparkle" */,
+				161CF3DD95056D3ABDC70A0E /* XCRemoteSwiftPackageReference "mlx-swift" */,
 			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = 21ABE26EE3AE7E582E967D38 /* Products */;
@@ -327,6 +342,7 @@
 				4EC2AAB8DEBA703889337655 /* RecentsStore.swift in Sources */,
 				8C85EA4C7B3EE4C6C90E33C8 /* RedactionStyle+UI.swift in Sources */,
 				5EE9FE9129BEB86AC4D3841D /* StatusPill.swift in Sources */,
+				7B00014B2DF6208903532999 /* TextChunker.swift in Sources */,
 				695108E323B4CB36AD7F93EC /* UpdateStatusFooter.swift in Sources */,
 				ED3C3B3A9BCA01C203A96296 /* UpdaterModel.swift in Sources */,
 			);
@@ -590,6 +606,14 @@
 /* End XCConfigurationList section */
 
 /* Begin XCRemoteSwiftPackageReference section */
+		161CF3DD95056D3ABDC70A0E /* XCRemoteSwiftPackageReference "mlx-swift" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/ml-explore/mlx-swift.git";
+			requirement = {
+				kind = upToNextMajorVersion;
+				minimumVersion = 0.31.3;
+			};
+		};
 		3E35E75C5FA34956A94714F7 /* XCRemoteSwiftPackageReference "openmed" */ = {
 			isa = XCRemoteSwiftPackageReference;
 			repositoryURL = "https://github.com/maziyarpanahi/openmed.git";
@@ -609,6 +633,11 @@
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
+		24CD94C499FE8010B6D0171D /* MLX */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 161CF3DD95056D3ABDC70A0E /* XCRemoteSwiftPackageReference "mlx-swift" */;
+			productName = MLX;
+		};
 		63F7FE88E8ED1B5CC40576DA /* Sparkle */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = 888EAF2248386707F1E66476 /* XCRemoteSwiftPackageReference "Sparkle" */;
