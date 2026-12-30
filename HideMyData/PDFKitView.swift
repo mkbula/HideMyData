@@ -6,6 +6,7 @@ struct PDFKitView: NSViewRepresentable {
     let document: PDFDocument?
     let editingMode: EditingMode
     let redactor: PDFRedactor
+    let pageJump: PDFRedactor.PageJump?
 
     func makeNSView(context: Context) -> InteractivePDFView {
         let view = InteractivePDFView()
@@ -28,11 +29,16 @@ struct PDFKitView: NSViewRepresentable {
         if nsView.redactor !== redactor {
             nsView.redactor = redactor
         }
+        if let pageJump, nsView.lastJump != pageJump {
+            nsView.lastJump = pageJump
+            if let page = nsView.document?.page(at: pageJump.index) { nsView.go(to: page) }
+        }
     }
 }
 
 final class InteractivePDFView: PDFView {
     weak var redactor: PDFRedactor?
+    var lastJump: PDFRedactor.PageJump?
 
     var editingMode: EditingMode = .view {
         didSet {

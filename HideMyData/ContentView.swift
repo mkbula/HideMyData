@@ -31,7 +31,10 @@ struct ContentView: View {
         .frame(minWidth: 760, minHeight: 600)
         .background(AmbientBackdrop())
         .background(WindowGlassConfigurator())
-        .task { await detector.loadIfCached() }
+        .task {
+            await detector.loadIfCached()
+            await OCREngine.prepare()
+        }
     }
 }
 

@@ -106,7 +106,7 @@ private struct RecentTile: View {
             Image(decorative: img, scale: 1, orientation: .up)
                 .resizable()
                 .interpolation(.high)
-                .aspectRatio(contentMode: .fill)
+                .scaledToFill()
         } else {
             ZStack {
                 Rectangle().fill(.thinMaterial)

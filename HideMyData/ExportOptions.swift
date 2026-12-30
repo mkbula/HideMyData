@@ -42,3 +42,17 @@ final class ExportOptionsAccessoryView: NSStackView {
         nil
     }
 }
+
+@MainActor
+enum ExportWarning {
+    /// Asks before exporting something detection could not read. Returns whether to go ahead.
+    static func confirm(_ problem: String) -> Bool {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = problem
+        alert.informativeText = "Sensitive details there may not be covered. Check by eye and add boxes by hand before you share the file."
+        alert.addButton(withTitle: "Go Back")
+        alert.addButton(withTitle: "Export Anyway")
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+}

@@ -63,6 +63,27 @@ final class PDFRedactor {
         didSet { if oldValue != redactionStyle { restyleAllAnnotations() } }
     }
 
+    /// Pages (from 1) that detection could not read in full. They need checking by eye before export.
+    private(set) var unreadablePages: [Int] = []
+    /// Whether the user closed the warning about `unreadablePages`. Export still asks.
+    var isWarningDismissed = false
+    /// What detection is doing right now.
+    private(set) var progress: String?
+    /// How much of the document is done, from 0 to 1. Nil while that is not known.
+    private(set) var progressFraction: Double?
+
+    /// A request to scroll the viewer to a page. Each request is new, so asking for the same page twice works.
+    struct PageJump: Equatable {
+        let id = UUID()
+        let index: Int
+    }
+    private(set) var pageJump: PageJump?
+
+    /// Scrolls the viewer to a page, counted from 1.
+    func show(page number: Int) {
+        pageJump = PageJump(index: number - 1)
+    }
+
     private var redactionAnnotations: [(page: PDFPage, annotation: PDFAnnotation)] = []
     private let blurCache: NSCache<PDFPage, CGImage> = {
         let cache = NSCache<PDFPage, CGImage>()
@@ -70,6 +91,8 @@ final class PDFRedactor {
         return cache
     }()
     private var detectionTask: Task<Void, Never>?
+    private var detectionGeneration = 0
+    private static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
 
     var statusText: String {
         switch phase {
@@ -88,6 +111,12 @@ final class PDFRedactor {
     var hasRedactions: Bool { !redactionAnnotations.isEmpty }
     var canDetect: Bool { document != nil && phase != .detecting }
     var redactionCount: Int { redactionAnnotations.count }
+
+    var unreadableWarning: String? {
+        guard !unreadablePages.isEmpty else { return nil }
+        let list = unreadablePages.map(String.init).formatted(.list(type: .and))
+        return unreadablePages.count == 1 ? "Page \(list) couldn't be read in full" : "Pages \(list) couldn't be read in full"
+    }
 
     // MARK: - Open / Save
 
@@ -111,6 +140,7 @@ final class PDFRedactor {
         clearRedactions(silently: true)
         blurCache.removeAllObjects()
         self.document = doc
+        self.pageJump = nil
         self.sourceURL = url
         self.phase = .loaded
         return true
@@ -129,13 +159,15 @@ final class PDFRedactor {
         clearRedactions(silently: true)
         blurCache.removeAllObjects()
         self.document = doc
+        self.pageJump = nil
         self.sourceURL = originalURL
         self.phase = .loaded
         return true
     }
 
     func save() {
-        guard document != nil else { return }
+        guard document != nil, phase != .detecting else { return }
+        if let warning = unreadableWarning, !ExportWarning.confirm(warning) { return }
         let panel = NSSavePanel()
         let exportAccessory = ExportOptionsAccessoryView()
         panel.allowedContentTypes = [.pdf]
@@ -161,121 +193,241 @@ final class PDFRedactor {
     }
 
     func cancelDetection() {
+        detectionGeneration += 1
+        endProgress()
         detectionTask?.cancel()
         detectionTask = nil
     }
 
-    private func runDetection(using detector: PIIDetector) async {
+    private func endProgress() {
+        progress = nil
+        progressFraction = nil
+    }
+
+    private func isCurrentRun(_ runID: Int) -> Bool {
+        !Task.isCancelled && detectionGeneration == runID
+    }
+
+    func runDetection(using detector: PIIDetector) async {
         guard let doc = document else { return }
+        detectionGeneration += 1
+        let runID = detectionGeneration
         clearRedactions(silently: true)
         phase = .detecting
+        defer { if detectionGeneration == runID { endProgress() } }
+        if !OCREngine.isPrepared {
+            progress = "Getting text recognition ready. This can take a minute or two after an update…"
+            await OCREngine.prepare()
+        }
 
-        var totalSpans = 0
-        var totalRects = 0
+        var tracer = IdentifierTracer()
+        var readings: [PageReading] = []
+        var people: [String] = []
+
+        // OCR and the model use different hardware, so the next page is read while this one is checked.
+        var nextReading: Task<PageReading, Never>?
+        defer { nextReading?.cancel() }
 
         for pageIndex in 0..<doc.pageCount {
-            if Task.isCancelled { return }
-            guard let page = doc.page(at: pageIndex) else { continue }
-
-            let pageText = page.string ?? ""
-            let source: PageTextSource
-            let modelInput: String
-            let offsetMap: [Int]
-            if pageText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                guard let ocrPage = await ocrText(for: page) else { continue }
-                if ocrPage.combinedText.isEmpty { continue }
-                source = .ocr(ocrPage)
-                let n = OCRNormalizer.normalize(ocrPage.combinedText)
-                modelInput = n.text
-                offsetMap = n.offsetMap
-            } else {
-                source = .nativeText(pageText)
-                modelInput = pageText
-                offsetMap = []
+            guard isCurrentRun(runID) else { return }
+            progress = "Checking page \(pageIndex + 1) of \(doc.pageCount)…"
+            progressFraction = Double(pageIndex) / Double(doc.pageCount)
+            guard let page = doc.page(at: pageIndex) else {
+                unreadablePages.append(pageIndex + 1)
+                nextReading = nil
+                continue
             }
-            let result = await detector.detect(modelInput)
-            if Task.isCancelled { return }
-            switch result {
-            case .failure(let err):
-                phase = .failed("Inference error on page \(pageIndex + 1): \(err.localizedDescription)")
+            let reading: PageReading
+            if let started = nextReading { reading = await started.value } else { reading = await read(page) }
+            guard isCurrentRun(runID) else { return }
+            nextReading = doc.page(at: pageIndex + 1).map { next in Task { await read(next) } }
+            if !reading.isComplete { unreadablePages.append(pageIndex + 1) }
+            readings.append(reading)
+
+            do {
+                people += try await redactSpans(in: reading, using: detector, tracer: &tracer, runID: runID)
+            } catch is CancellationError {
                 return
-            case .success(let spans):
-                totalSpans += spans.count
-                var unmapped: [DetectedSpan] = []
-                for span in spans {
-                    let (s, e) = OCRNormalizer.translateRange(
-                        start: span.start, end: span.end, map: offsetMap, originalCount: source.text.count
-                    )
-                    let translated = DetectedSpan(
-                        category: span.category, text: span.text,
-                        start: s, end: e, confidence: span.confidence
-                    )
-                    let rects = boundingRects(for: translated, source: source, on: page)
-                    if rects.isEmpty {
-                        unmapped.append(translated)
+            } catch {
+                guard isCurrentRun(runID) else { return }
+                unreadablePages = Array(1...doc.pageCount)
+                phase = .failed("Inference error on page \(pageIndex + 1): \(error.localizedDescription)")
+                return
+            }
+            guard isCurrentRun(runID) else { return }
+            for source in reading.sources {
+                addDetected(RunScanner.rects(in: source.runs, tracer: &tracer), in: source.frame, on: reading.page)
+            }
+        }
+
+        guard isCurrentRun(runID) else { return }
+        // With the whole document read, hide captioned names, then every other copy of each confirmed ID and name.
+        var names = NameFinder(documentRuns: readings.flatMap { $0.sources.flatMap(\.runs) })
+        people.forEach { names.confirm($0) }
+        for reading in readings {
+            for (runs, frame) in reading.sources {
+                addDetected(names.captionedRects(in: runs), in: frame, on: reading.page)
+            }
+        }
+        for reading in readings {
+            for (runs, frame) in reading.sources {
+                let copies = tracer.rects(in: runs + TextRun.joiningSplitDigits(runs)) + names.tracedRects(in: runs)
+                addDetected(copies, in: frame, on: reading.page)
+            }
+        }
+
+        phase = .redacted(spanCount: redactionAnnotations.count, rectCount: redactionAnnotations.count)
+    }
+
+    /// Everything that could be read from one page: its text layer, plus OCR at two sizes
+    /// and in bands, because each pass picks up some values the others miss.
+    private struct PageReading {
+        let page: PDFPage
+        let nativeText: String
+        let native: (runs: [TextRun], frame: PageFrame)
+        let ocr: [(page: OCRPage, frame: PageFrame)]
+        let sources: [(runs: [TextRun], frame: PageFrame)]
+        let isComplete: Bool
+
+        var hasNativeText: Bool { !nativeText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
+
+    private func read(_ page: PDFPage) async -> PageReading {
+        var frame = PageFrame(page)
+        var ocr: [(page: OCRPage, frame: PageFrame)] = []
+        var failed = false
+        var hasInk = false
+        // The first pass shows which way up the text is. The larger pass and the bands then run side by side.
+        if let image = renderUnrotated(page, scale: 2), let displayed = frame.upright(image) {
+            hasInk = OCREngine.hasInk(displayed)
+            if let result = try? await OCREngine.recognize(displayed) {
+                ocr.append((result, frame))
+                let readable = frame.uprighted(for: result.directions(imageSize: CGSize(width: displayed.width, height: displayed.height)))
+                if readable.rotation != frame.rotation {
+                    if let turned = readable.upright(image), let better = try? await OCREngine.recognize(turned) {
+                        frame = readable
+                        ocr.append((better, frame))
                     } else {
-                        for rect in rects {
-                            addRedaction(rect: rect, on: page, source: .auto)
-                            totalRects += 1
-                        }
+                        failed = true
                     }
                 }
-                if !unmapped.isEmpty, case .nativeText = source {
-                    let recovered = await rectsViaOCRFallback(for: unmapped, on: page)
-                    for (rect, _) in recovered {
-                        addRedaction(rect: rect, on: page, source: .auto)
-                        totalRects += 1
+            } else {
+                failed = true
+            }
+        } else {
+            failed = true
+        }
+        if !Task.isCancelled, let image = renderUnrotated(page, scale: 3), let displayed = frame.upright(image) {
+            hasInk = hasInk || OCREngine.hasInk(displayed)
+            async let whole = try? OCREngine.recognize(displayed)
+            async let bands = try? OCREngine.recognizeBands(displayed)
+            if let whole = await whole { ocr.append((whole, frame)) } else { failed = true }
+            if let bands = await bands { ocr += bands.map { ($0, frame) } } else { failed = true }
+        } else {
+            failed = true
+        }
+        let native = NativeTextReader.read(page, frame: PageFrame(page))
+        let foundNothing = hasInk && ocr.allSatisfy(\.page.combinedText.isEmpty)
+        return PageReading(
+            page: page,
+            nativeText: page.string ?? "",
+            native: native,
+            ocr: ocr,
+            sources: [native] + ocr.map { ($0.page.runs, $0.frame) },
+            isComplete: !failed && !foundNothing
+        )
+    }
+
+    /// Runs the model and the text patterns over the page's text, then over any OCR text not already covered.
+    /// Returns the names of people the model was confident about.
+    private func redactSpans(
+        in reading: PageReading, using detector: PIIDetector, tracer: inout IdentifierTracer, runID: Int
+    ) async throws -> [String] {
+        var covered: [(text: String, rect: CGRect)] = []
+        var people: [String] = []
+        if reading.hasNativeText {
+            covered = reading.native.runs.map { ($0.text, reading.native.frame.pageRect(fromDisplay: $0.box)) }
+            for span in try await spans(in: reading.nativeText, using: detector, runID: runID) {
+                tracer.confirm(span)
+                if span.isConfidentName { people.append(span.text) }
+                let rects = nativeRects(for: span, in: reading)
+                if rects.isEmpty {
+                    for source in reading.ocr {
+                        addDetected(ocrRects(matching: span.text, in: source.page), in: source.frame, on: reading.page)
                     }
+                } else {
+                    for rect in rects { addDetected(pageRect: rect, on: reading.page) }
                 }
             }
         }
-
-        phase = .redacted(spanCount: totalSpans, rectCount: totalRects)
-    }
-
-    private enum PageTextSource {
-        case nativeText(String)
-        case ocr(OCRPage)
-
-        var text: String {
-            switch self {
-            case .nativeText(let s): return s
-            case .ocr(let p): return p.combinedText
+        for (ocrPage, frame) in reading.ocr {
+            let fresh = ocrPage.lines(notCoveredBy: covered) { frame.pageRect(fromDisplay: $0) }
+            guard !fresh.combinedText.isEmpty else { continue }
+            covered += fresh.runs.map { ($0.text, frame.pageRect(fromDisplay: $0.box)) }
+            let input = OCRNormalizer.normalize(fresh.combinedText)
+            for span in try await spans(in: input.text, using: detector, runID: runID) {
+                tracer.confirm(span)
+                if span.isConfidentName { people.append(span.text) }
+                let range = OCRNormalizer.translateRange(
+                    start: span.start, end: span.end, map: input.offsetMap, originalCount: fresh.combinedText.count
+                )
+                addDetected(fresh.normalizedBoxes(start: range.start, end: range.end).map(OCRPage.padded), in: frame, on: reading.page)
             }
         }
+        return people
     }
 
-    private func ocrText(for page: PDFPage) async -> OCRPage? {
-        guard let cg = renderPageToCGImage(page, scale: 2) else { return nil }
-        return try? await OCREngine.recognize(cg)
+    private func spans(in text: String, using detector: PIIDetector, runID: Int) async throws -> [DetectedSpan] {
+        guard isCurrentRun(runID) else { throw CancellationError() }
+        let result = await detector.detect(text)
+        guard isCurrentRun(runID) else { throw CancellationError() }
+        return try result.get()
     }
 
-    private func renderPageToCGImage(_ page: PDFPage, scale: CGFloat) -> CGImage? {
-        let pageBounds = page.bounds(for: .mediaBox)
-        let pixelWidth = Int(pageBounds.width * scale)
-        let pixelHeight = Int(pageBounds.height * scale)
+    /// Draws the page as if it had no rotation, without our own redaction boxes, so pixels map directly to page coordinates.
+    private func renderUnrotated(_ page: PDFPage, scale: CGFloat) -> CGImage? {
+        let pageBounds = page.bounds(for: .cropBox)
+        let maxDimension: CGFloat = 4096
+        let effectiveScale = min(scale, maxDimension / max(pageBounds.width, pageBounds.height, 1))
+        let pixelWidth = Int(pageBounds.width * effectiveScale)
+        let pixelHeight = Int(pageBounds.height * effectiveScale)
         guard pixelWidth > 0, pixelHeight > 0 else { return nil }
 
         let detached = redactionAnnotations.filter { $0.page === page }.map { $0.annotation }
         for ann in detached { page.removeAnnotation(ann) }
-        defer { for ann in detached { page.addAnnotation(ann) } }
+        let rotation = page.rotation
+        if rotation != 0 { page.rotation = 0 }
+        defer {
+            if rotation != 0 { page.rotation = rotation }
+            for ann in detached { page.addAnnotation(ann) }
+        }
 
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
         guard let ctx = CGContext(
             data: nil, width: pixelWidth, height: pixelHeight,
-            bitsPerComponent: 8, bytesPerRow: 0, space: colorSpace,
+            bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else { return nil }
         ctx.setFillColor(NSColor.white.cgColor)
         ctx.fill(CGRect(x: 0, y: 0, width: pixelWidth, height: pixelHeight))
-        ctx.scaleBy(x: scale, y: scale)
-        page.draw(with: .mediaBox, to: ctx)
+        ctx.scaleBy(x: effectiveScale, y: effectiveScale)
+        page.draw(with: .cropBox, to: ctx)
         return ctx.makeImage()
     }
 
     // MARK: - Annotations
 
     enum RedactionSource { case auto, manual }
+
+    private func addDetected(_ displayRects: [CGRect], in frame: PageFrame, on page: PDFPage) {
+        for rect in displayRects { addDetected(pageRect: frame.pageRect(fromDisplay: rect), on: page) }
+    }
+
+    /// The same value is usually found several ways, so skip boxes that are already covered.
+    private func addDetected(pageRect rect: CGRect, on page: PDFPage) {
+        guard rect.width > 0.5, rect.height > 0.5 else { return }
+        let isCovered = redactionAnnotations.contains { $0.page === page && $0.annotation.bounds.insetBy(dx: -0.5, dy: -0.5).contains(rect) }
+        if !isCovered { addRedaction(rect: rect, on: page, source: .auto) }
+    }
 
     @discardableResult
     func addRedaction(rect: CGRect, on page: PDFPage, source: RedactionSource = .manual) -> PDFAnnotation {
@@ -290,7 +442,7 @@ final class PDFRedactor {
             let blurAnn = BlurRedactionAnnotation(bounds: padded, forType: .square, withProperties: nil)
             blurAnn.border = nil
             blurAnn.blurredPageImage = blurredImage(for: page)
-            blurAnn.pageMediaBoxRect = page.bounds(for: .mediaBox)
+            blurAnn.pageMediaBoxRect = page.bounds(for: .cropBox)
             ann = blurAnn
         }
         page.addAnnotation(ann)
@@ -332,6 +484,8 @@ final class PDFRedactor {
             page.removeAnnotation(ann)
         }
         redactionAnnotations.removeAll()
+        unreadablePages.removeAll()
+        isWarningDismissed = false
         if !silently, document != nil { phase = .loaded }
     }
 
@@ -349,30 +503,15 @@ final class PDFRedactor {
 
     // MARK: - Bounding rects via character offsets (with text-search fallback)
 
-    private func boundingRects(for span: DetectedSpan, source: PageTextSource, on page: PDFPage) -> [CGRect] {
-        switch source {
-        case .nativeText(let pageText):
-            if span.start >= 0,
-               span.end > span.start,
-               let utf16Range = nsRange(start: span.start, end: span.end, in: pageText),
-               let selection = page.selection(for: utf16Range) {
-                let rects = perLineRects(of: selection, on: page)
-                if !rects.isEmpty { return rects }
-            }
-            return rectsByTextSearch(needle: span.text, on: page)
-
-        case .ocr(let ocrPage):
-            let normRects = ocrPage.normalizedBoxes(start: span.start, end: span.end)
-            let pageBounds = page.bounds(for: .mediaBox)
-            return normRects.map { norm in
-                CGRect(
-                    x: norm.minX * pageBounds.width,
-                    y: norm.minY * pageBounds.height,
-                    width: norm.width * pageBounds.width,
-                    height: norm.height * pageBounds.height
-                )
-            }
+    private func nativeRects(for span: DetectedSpan, in reading: PageReading) -> [CGRect] {
+        if span.start >= 0,
+           span.end > span.start,
+           let utf16Range = nsRange(start: span.start, end: span.end, in: reading.nativeText),
+           let selection = reading.page.selection(for: utf16Range) {
+            let rects = perLineRects(of: selection, on: reading.page)
+            if !rects.isEmpty { return rects }
         }
+        return rectsByTextSearch(needle: span.text, on: reading.page)
     }
 
     private func nsRange(start: Int, end: Int, in text: String) -> NSRange? {
@@ -407,26 +546,17 @@ final class PDFRedactor {
         return rects
     }
 
-    private func rectsViaOCRFallback(for spans: [DetectedSpan], on page: PDFPage) async -> [(CGRect, DetectedSpan)] {
-        guard let ocrPage = await ocrText(for: page), !ocrPage.combinedText.isEmpty else { return [] }
-        let pageBounds = page.bounds(for: .mediaBox)
+    /// Display rects of every place the OCR text contains `needle`.
+    private func ocrRects(matching needle: String, in ocrPage: OCRPage) -> [CGRect] {
+        guard !needle.isEmpty else { return [] }
         let text = ocrPage.combinedText
-        var results: [(CGRect, DetectedSpan)] = []
-        for span in spans where !span.text.isEmpty {
-            var searchStart = text.startIndex
-            while let r = text.range(of: span.text, options: [.caseInsensitive], range: searchStart..<text.endIndex) {
-                let s = text.distance(from: text.startIndex, to: r.lowerBound)
-                let e = text.distance(from: text.startIndex, to: r.upperBound)
-                for norm in ocrPage.normalizedBoxes(start: s, end: e) {
-                    results.append((CGRect(
-                        x: norm.minX * pageBounds.width,
-                        y: norm.minY * pageBounds.height,
-                        width: norm.width * pageBounds.width,
-                        height: norm.height * pageBounds.height
-                    ), span))
-                }
-                searchStart = r.upperBound
-            }
+        var results: [CGRect] = []
+        var searchStart = text.startIndex
+        while let r = text.range(of: needle, options: [.caseInsensitive], range: searchStart..<text.endIndex) {
+            let s = text.distance(from: text.startIndex, to: r.lowerBound)
+            let e = text.distance(from: text.startIndex, to: r.upperBound)
+            results.append(contentsOf: ocrPage.normalizedBoxes(start: s, end: e).map(OCRPage.padded))
+            searchStart = r.upperBound
         }
         return results
     }
@@ -436,33 +566,7 @@ final class PDFRedactor {
     private func blurredImage(for page: PDFPage) -> CGImage? {
         if let cached = blurCache.object(forKey: page) { return cached }
 
-        let pageBounds = page.bounds(for: .mediaBox)
-        let scale: CGFloat = 2.0
-        let pixelWidth = Int(pageBounds.width * scale)
-        let pixelHeight = Int(pageBounds.height * scale)
-        guard pixelWidth > 0, pixelHeight > 0 else { return nil }
-
-        let detached = redactionAnnotations.filter { $0.page === page }.map { $0.annotation }
-        for ann in detached { page.removeAnnotation(ann) }
-        defer { for ann in detached { page.addAnnotation(ann) } }
-
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        guard let ctx = CGContext(
-            data: nil,
-            width: pixelWidth,
-            height: pixelHeight,
-            bitsPerComponent: 8,
-            bytesPerRow: 0,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else { return nil }
-
-        ctx.setFillColor(NSColor.white.cgColor)
-        ctx.fill(CGRect(x: 0, y: 0, width: pixelWidth, height: pixelHeight))
-        ctx.scaleBy(x: scale, y: scale)
-        page.draw(with: .mediaBox, to: ctx)
-
-        guard let sharpCG = ctx.makeImage() else { return nil }
+        guard let sharpCG = renderUnrotated(page, scale: 2) else { return nil }
         guard let blurred = gaussianBlurred(sharpCG) else { return nil }
 
         blurCache.setObject(blurred, forKey: page)
@@ -475,13 +579,12 @@ final class PDFRedactor {
         blur.inputImage = sharpCI
         blur.radius = Float(min(sharp.width, sharp.height)) * 0.02
         guard let blurredCI = blur.outputImage?.cropped(to: sharpCI.extent) else { return nil }
-        let ciContext = CIContext(options: [.useSoftwareRenderer: false])
-        return ciContext.createCGImage(blurredCI, from: blurredCI.extent)
+        return Self.ciContext.createCGImage(blurredCI, from: blurredCI.extent)
     }
 
     // MARK: - True (rasterized) save
 
-    private func saveSecurely(to url: URL, options: ExportOptions) -> URL? {
+    func saveSecurely(to url: URL, options: ExportOptions) -> URL? {
         guard let doc = document else { return nil }
         let newDoc = PDFDocument()
         newDoc.documentAttributes = options.removeMetadata ? [:] : doc.documentAttributes
@@ -508,37 +611,27 @@ final class PDFRedactor {
     }
 
     private func bakedPage(_ page: PDFPage, rects: [CGRect], style: RedactionStyle) -> PDFPage? {
-        let pageBounds = page.bounds(for: .mediaBox)
+        let pageBounds = page.bounds(for: .cropBox)
         let scale: CGFloat = 2.0
-        let pixelWidth = Int(pageBounds.width * scale)
-        let pixelHeight = Int(pageBounds.height * scale)
-        guard pixelWidth > 0, pixelHeight > 0 else { return nil }
-
-        let detached = redactionAnnotations.filter { $0.page === page }.map { $0.annotation }
-        for ann in detached { page.removeAnnotation(ann) }
-        defer { for ann in detached { page.addAnnotation(ann) } }
-
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let sharp = renderUnrotated(page, scale: scale) else { return nil }
+        let pixelWidth = sharp.width
+        let pixelHeight = sharp.height
+        let scaleX = CGFloat(pixelWidth) / max(pageBounds.width, 1)
+        let scaleY = CGFloat(pixelHeight) / max(pageBounds.height, 1)
         guard let ctx = CGContext(
             data: nil,
             width: pixelWidth,
             height: pixelHeight,
             bitsPerComponent: 8,
             bytesPerRow: 0,
-            space: colorSpace,
+            space: CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else { return nil }
-
-        ctx.setFillColor(NSColor.white.cgColor)
-        ctx.fill(CGRect(x: 0, y: 0, width: pixelWidth, height: pixelHeight))
-        ctx.saveGState()
-        ctx.scaleBy(x: scale, y: scale)
-        page.draw(with: .mediaBox, to: ctx)
-        ctx.restoreGState()
+        ctx.draw(sharp, in: CGRect(x: 0, y: 0, width: pixelWidth, height: pixelHeight))
 
         let pixelRects: [CGRect] = rects.map { r in
-            CGRect(x: r.minX * scale, y: r.minY * scale,
-                   width: r.width * scale, height: r.height * scale)
+            CGRect(x: (r.minX - pageBounds.minX) * scaleX, y: (r.minY - pageBounds.minY) * scaleY,
+                   width: r.width * scaleX, height: r.height * scaleY)
                 .insetBy(dx: -2, dy: -2)
         }
 
@@ -548,8 +641,7 @@ final class PDFRedactor {
             for r in pixelRects { ctx.fill(r) }
 
         case .blur:
-            guard let sharpCG = ctx.makeImage() else { return nil }
-            guard let blurredCG = gaussianBlurred(sharpCG) else { return nil }
+            guard let blurredCG = gaussianBlurred(sharp) else { return nil }
 
             for r in pixelRects {
                 ctx.saveGState()
@@ -561,7 +653,9 @@ final class PDFRedactor {
 
         guard let finalCG = ctx.makeImage() else { return nil }
         let image = NSImage(cgImage: finalCG, size: pageBounds.size)
-        return PDFPage(image: image)
+        let baked = PDFPage(image: image)
+        baked?.rotation = page.rotation
+        return baked
     }
 
     private func suggestedSaveName() -> String {

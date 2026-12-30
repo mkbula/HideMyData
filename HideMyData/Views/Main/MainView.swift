@@ -18,6 +18,12 @@ struct MainView: View {
 
     private var shouldShowEmpty: Bool { showHome || activeIsEmpty }
 
+    private var statusPillTop: CGFloat {
+        if shouldShowEmpty { return 22 }
+        let showsBanner = inputMode == .pdf ? pdfRedactor.showsWarning : imageRedactor.showsWarning
+        return 78 + (showsBanner ? UnreadableBanner.height + UnreadableBanner.spacing : 0)
+    }
+
     var body: some View {
         ZStack(alignment: .top) {
             if shouldShowEmpty {
@@ -62,7 +68,7 @@ struct MainView: View {
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
             .padding(.horizontal, 22)
-            .padding(.top, shouldShowEmpty ? 22 : 78)
+            .padding(.top, statusPillTop)
             .allowsHitTesting(false)
 
             if !shouldShowEmpty {

@@ -26,7 +26,11 @@ struct StatusPill: View {
         Group {
             if let visible {
                 HStack(spacing: 8) {
-                    visible.kind.icon
+                    if let fraction = visible.fraction {
+                        ProgressView(value: fraction).progressViewStyle(.circular).controlSize(.small)
+                    } else {
+                        visible.kind.icon
+                    }
                     Text(visible.text)
                         .font(.callout)
                         .foregroundStyle(visible.kind.foreground)
@@ -89,11 +93,14 @@ struct StatusPillContent: Equatable {
     let kind: Kind
     let text: LocalizedStringKey
     let autoDismissAfter: Duration?
+    /// Fills the progress ring. Without it, progress shows as a spinner.
+    let fraction: Double?
 
-    init(kind: Kind, text: LocalizedStringKey, autoDismissAfter: Duration? = nil) {
+    init(kind: Kind, text: LocalizedStringKey, autoDismissAfter: Duration? = nil, fraction: Double? = nil) {
         self.kind = kind
         self.text = text
         self.autoDismissAfter = autoDismissAfter
+        self.fraction = fraction
     }
 
     static func resolve(
@@ -103,7 +110,8 @@ struct StatusPillContent: Equatable {
         inputMode: InputMode,
         showingDocument: Bool
     ) -> StatusPillContent? {
-        if let dpill = detector.statusPill { return dpill }
+        let isDetecting = inputMode == .pdf ? pdfRedactor.phase == .detecting : imageRedactor.phase == .detecting
+        if !(showingDocument && isDetecting), let dpill = detector.statusPill { return dpill }
         guard showingDocument else { return nil }
         switch inputMode {
         case .pdf: return pdfRedactor.statusPill
@@ -131,6 +139,7 @@ private extension PDFRedactor {
     var statusPill: StatusPillContent? {
         guard !statusText.isEmpty, phase != .empty else { return nil }
         return switch phase {
+        case .redacted where unreadableWarning != nil: nil  // UnreadableBanner says it
         case .redacted(_, let rects):
             StatusPillContent(
                 kind: .success("checkmark.seal.fill"),
@@ -140,7 +149,7 @@ private extension PDFRedactor {
         case .saved(let url):
             StatusPillContent(kind: .success("tray.and.arrow.down.fill"), text: "\(url.lastPathComponent)")
         case .detecting:
-            StatusPillContent(kind: .progress, text: "Detecting…")
+            StatusPillContent(kind: .progress, text: "\(progress ?? "Detecting…")", fraction: progressFraction)
         case .failed(let msg):
             StatusPillContent(kind: .warning("exclamationmark.triangle.fill"), text: "\(msg)")
         default: nil
@@ -152,6 +161,7 @@ private extension ImageRedactor {
     var statusPill: StatusPillContent? {
         guard !statusText.isEmpty, phase != .empty else { return nil }
         return switch phase {
+        case .redacted where unreadableWarning != nil: nil  // UnreadableBanner says it
         case .redacted(_, let rects):
             StatusPillContent(
                 kind: .success("checkmark.seal.fill"),
@@ -161,7 +171,7 @@ private extension ImageRedactor {
         case .saved(let url):
             StatusPillContent(kind: .success("tray.and.arrow.down.fill"), text: "\(url.lastPathComponent)")
         case .detecting:
-            StatusPillContent(kind: .progress, text: "Detecting…")
+            StatusPillContent(kind: .progress, text: "\(progress ?? "Detecting…")")
         case .failed(let msg):
             StatusPillContent(kind: .warning("exclamationmark.triangle.fill"), text: "\(msg)")
         default: nil
