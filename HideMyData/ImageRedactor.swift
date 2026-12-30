@@ -26,8 +26,16 @@ final class ImageRedactor {
     var redactionStyle: RedactionStyle = .blackRectangle
     var editingMode: EditingMode = .view
 
+    /// Set when detection could not read or check the image in full.
+    private(set) var unreadableReason: String?
+    /// Whether the user closed the warning about `unreadableReason`. Export still asks.
+    var isWarningDismissed = false
+
+    var unreadableWarning: String? { unreadableReason }
+
     private var sourceImageProperties: [CFString: Any]?
     private var detectionTask: Task<Void, Never>?
+    private var detectionGeneration = 0
 
     var statusText: String {
         switch phase {
@@ -108,11 +116,14 @@ final class ImageRedactor {
         self.sourceUTI = uti
         self.sourceImageProperties = properties
         self.redactionRects = []
+        self.unreadableReason = nil
+        self.isWarningDismissed = false
         self.phase = .loaded
     }
 
     func save() {
-        guard image != nil else { return }
+        guard image != nil, phase != .detecting else { return }
+        if let warning = unreadableWarning, !ExportWarning.confirm(warning) { return }
         let outUTI = sourceUTI ?? .png
         let panel = NSSavePanel()
         let exportAccessory = ExportOptionsAccessoryView()
@@ -139,21 +150,33 @@ final class ImageRedactor {
     }
 
     func cancelDetection() {
+        detectionGeneration += 1
         detectionTask?.cancel()
         detectionTask = nil
     }
 
+    private func isCurrentRun(_ runID: Int) -> Bool {
+        !Task.isCancelled && detectionGeneration == runID
+    }
+
     private func runDetection(using detector: PIIDetector) async {
         guard let cg = image else { return }
+        detectionGeneration += 1
+        let runID = detectionGeneration
         redactionRects.removeAll()
+        unreadableReason = nil
+        isWarningDismissed = false
         phase = .detecting
 
         guard let ocr = try? await OCREngine.recognize(cg) else {
+            guard isCurrentRun(runID) else { return }
+            unreadableReason = "This image couldn't be read"
             phase = .failed("OCR failed")
             return
         }
-        if Task.isCancelled { return }
+        guard isCurrentRun(runID) else { return }
         if ocr.combinedText.isEmpty {
+            if OCREngine.hasInk(cg) { unreadableReason = "No text could be read in this image" }
             phase = .redacted(spanCount: 0, rectCount: 0)
             return
         }
@@ -162,9 +185,10 @@ final class ImageRedactor {
         let originalCount = ocr.combinedText.count
 
         let result = await detector.detect(modelInput)
-        if Task.isCancelled { return }
+        guard isCurrentRun(runID) else { return }
         switch result {
         case .failure(let err):
+            unreadableReason = "Detection failed before this image could be checked"
             phase = .failed("Inference error: \(err.localizedDescription)")
         case .success(let spans):
             for span in spans {
@@ -183,6 +207,7 @@ final class ImageRedactor {
     func clearRedactions() {
         cancelDetection()
         redactionRects.removeAll()
+        unreadableReason = nil
         if image != nil { phase = .loaded }
     }
 

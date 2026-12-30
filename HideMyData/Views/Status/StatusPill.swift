@@ -131,6 +131,7 @@ private extension PDFRedactor {
     var statusPill: StatusPillContent? {
         guard !statusText.isEmpty, phase != .empty else { return nil }
         return switch phase {
+        case .redacted where unreadableWarning != nil: nil  // UnreadableBanner says it
         case .redacted(_, let rects):
             StatusPillContent(
                 kind: .success("checkmark.seal.fill"),
@@ -152,6 +153,7 @@ private extension ImageRedactor {
     var statusPill: StatusPillContent? {
         guard !statusText.isEmpty, phase != .empty else { return nil }
         return switch phase {
+        case .redacted where unreadableWarning != nil: nil  // UnreadableBanner says it
         case .redacted(_, let rects):
             StatusPillContent(
                 kind: .success("checkmark.seal.fill"),

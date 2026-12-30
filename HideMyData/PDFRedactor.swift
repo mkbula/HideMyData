@@ -63,6 +63,23 @@ final class PDFRedactor {
         didSet { if oldValue != redactionStyle { restyleAllAnnotations() } }
     }
 
+    /// Pages (from 1) that detection could not read in full. They need checking by eye before export.
+    private(set) var unreadablePages: [Int] = []
+    /// Whether the user closed the warning about `unreadablePages`. Export still asks.
+    var isWarningDismissed = false
+
+    /// A request to scroll the viewer to a page. Each request is new, so asking for the same page twice works.
+    struct PageJump: Equatable {
+        let id = UUID()
+        let index: Int
+    }
+    private(set) var pageJump: PageJump?
+
+    /// Scrolls the viewer to a page, counted from 1.
+    func show(page number: Int) {
+        pageJump = PageJump(index: number - 1)
+    }
+
     private var redactionAnnotations: [(page: PDFPage, annotation: PDFAnnotation)] = []
     private let blurCache: NSCache<PDFPage, CGImage> = {
         let cache = NSCache<PDFPage, CGImage>()
@@ -70,6 +87,7 @@ final class PDFRedactor {
         return cache
     }()
     private var detectionTask: Task<Void, Never>?
+    private var detectionGeneration = 0
     private static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
 
     var statusText: String {
@@ -89,6 +107,12 @@ final class PDFRedactor {
     var hasRedactions: Bool { !redactionAnnotations.isEmpty }
     var canDetect: Bool { document != nil && phase != .detecting }
     var redactionCount: Int { redactionAnnotations.count }
+
+    var unreadableWarning: String? {
+        guard !unreadablePages.isEmpty else { return nil }
+        let list = unreadablePages.map(String.init).formatted(.list(type: .and))
+        return unreadablePages.count == 1 ? "Page \(list) couldn't be read in full" : "Pages \(list) couldn't be read in full"
+    }
 
     // MARK: - Open / Save
 
@@ -112,6 +136,7 @@ final class PDFRedactor {
         clearRedactions(silently: true)
         blurCache.removeAllObjects()
         self.document = doc
+        self.pageJump = nil
         self.sourceURL = url
         self.phase = .loaded
         return true
@@ -130,13 +155,15 @@ final class PDFRedactor {
         clearRedactions(silently: true)
         blurCache.removeAllObjects()
         self.document = doc
+        self.pageJump = nil
         self.sourceURL = originalURL
         self.phase = .loaded
         return true
     }
 
     func save() {
-        guard document != nil else { return }
+        guard document != nil, phase != .detecting else { return }
+        if let warning = unreadableWarning, !ExportWarning.confirm(warning) { return }
         let panel = NSSavePanel()
         let exportAccessory = ExportOptionsAccessoryView()
         panel.allowedContentTypes = [.pdf]
@@ -162,12 +189,19 @@ final class PDFRedactor {
     }
 
     func cancelDetection() {
+        detectionGeneration += 1
         detectionTask?.cancel()
         detectionTask = nil
     }
 
+    private func isCurrentRun(_ runID: Int) -> Bool {
+        !Task.isCancelled && detectionGeneration == runID
+    }
+
     private func runDetection(using detector: PIIDetector) async {
         guard let doc = document else { return }
+        detectionGeneration += 1
+        let runID = detectionGeneration
         clearRedactions(silently: true)
         phase = .detecting
 
@@ -175,16 +209,25 @@ final class PDFRedactor {
         var totalRects = 0
 
         for pageIndex in 0..<doc.pageCount {
-            if Task.isCancelled { return }
-            guard let page = doc.page(at: pageIndex) else { continue }
+            guard isCurrentRun(runID) else { return }
+            guard let page = doc.page(at: pageIndex) else {
+                unreadablePages.append(pageIndex + 1)
+                continue
+            }
 
             let pageText = page.string ?? ""
             let source: PageTextSource
             let modelInput: String
             let offsetMap: [Int]
             if pageText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                guard let ocrPage = await ocrText(for: page) else { continue }
-                if ocrPage.combinedText.isEmpty { continue }
+                guard let ocrPage = await ocrText(for: page) else {
+                    unreadablePages.append(pageIndex + 1)
+                    continue
+                }
+                if ocrPage.combinedText.isEmpty {
+                    if let image = renderUnrotated(page, scale: 1), OCREngine.hasInk(image) { unreadablePages.append(pageIndex + 1) }
+                    continue
+                }
                 source = .ocr(ocrPage)
                 let n = OCRNormalizer.normalize(ocrPage.combinedText)
                 modelInput = n.text
@@ -195,9 +238,10 @@ final class PDFRedactor {
                 offsetMap = []
             }
             let result = await detector.detect(modelInput)
-            if Task.isCancelled { return }
+            guard isCurrentRun(runID) else { return }
             switch result {
             case .failure(let err):
+                unreadablePages = Array(1...doc.pageCount)
                 phase = .failed("Inference error on page \(pageIndex + 1): \(err.localizedDescription)")
                 return
             case .success(let spans):
@@ -340,6 +384,8 @@ final class PDFRedactor {
             page.removeAnnotation(ann)
         }
         redactionAnnotations.removeAll()
+        unreadablePages.removeAll()
+        isWarningDismissed = false
         if !silently, document != nil { phase = .loaded }
     }
 

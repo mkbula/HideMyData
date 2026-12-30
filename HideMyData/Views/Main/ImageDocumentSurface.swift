@@ -8,72 +8,77 @@ struct ImageDocumentSurface: View {
 
     var body: some View {
         if let image = redactor.image {
-            GeometryReader { geo in
-                let pixelSize = redactor.pixelSize
-                let scale = min(geo.size.width / pixelSize.width,
-                                geo.size.height / pixelSize.height,
-                                1.0)
-                let displaySize = CGSize(width: pixelSize.width * scale,
-                                         height: pixelSize.height * scale)
-
-                ZStack(alignment: .topLeading) {
-                    Image(decorative: image, scale: 1, orientation: .up)
-                        .resizable()
-                        .interpolation(.high)
-                        .frame(width: displaySize.width, height: displaySize.height)
-
-                    redactionsLayer(image: image, scale: scale, displaySize: displaySize)
-
-                    if redactor.editingMode == .add, let s = dragStart, let c = dragCurrent {
-                        DragPreview(start: s, end: c)
-                    }
+            VStack(spacing: UnreadableBanner.spacing) {
+                if redactor.showsWarning, let warning = redactor.unreadableWarning {
+                    UnreadableBanner(text: "\(warning). Check before sharing.", onDismiss: { redactor.isWarningDismissed = true })
                 }
-                .frame(width: displaySize.width, height: displaySize.height)
-                .contentShape(Rectangle())
-                .gesture(
-                    DragGesture(minimumDistance: 5, coordinateSpace: .local)
-                        .onChanged { value in
-                            guard redactor.editingMode == .add else { return }
-                            dragStart = value.startLocation
-                            dragCurrent = value.location
+                GeometryReader { geo in
+                    let pixelSize = redactor.pixelSize
+                    let scale = min(geo.size.width / pixelSize.width,
+                                    geo.size.height / pixelSize.height,
+                                    1.0)
+                    let displaySize = CGSize(width: pixelSize.width * scale,
+                                             height: pixelSize.height * scale)
+
+                    ZStack(alignment: .topLeading) {
+                        Image(decorative: image, scale: 1, orientation: .up)
+                            .resizable()
+                            .interpolation(.high)
+                            .frame(width: displaySize.width, height: displaySize.height)
+
+                        redactionsLayer(image: image, scale: scale, displaySize: displaySize)
+
+                        if redactor.editingMode == .add, let s = dragStart, let c = dragCurrent {
+                            DragPreview(start: s, end: c)
                         }
-                        .onEnded { value in
-                            defer { dragStart = nil; dragCurrent = nil }
-                            guard redactor.editingMode == .add else { return }
-                            let r = displayRect(from: value.startLocation, to: value.location)
-                            let inImage = CGRect(
-                                x: r.minX / scale,
-                                y: r.minY / scale,
-                                width: r.width / scale,
-                                height: r.height / scale
-                            ).intersection(CGRect(origin: .zero, size: pixelSize))
-                            if inImage.width > 4 && inImage.height > 4 {
-                                redactor.addRedaction(rect: inImage)
+                    }
+                    .frame(width: displaySize.width, height: displaySize.height)
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 5, coordinateSpace: .local)
+                            .onChanged { value in
+                                guard redactor.editingMode == .add else { return }
+                                dragStart = value.startLocation
+                                dragCurrent = value.location
                             }
+                            .onEnded { value in
+                                defer { dragStart = nil; dragCurrent = nil }
+                                guard redactor.editingMode == .add else { return }
+                                let r = displayRect(from: value.startLocation, to: value.location)
+                                let inImage = CGRect(
+                                    x: r.minX / scale,
+                                    y: r.minY / scale,
+                                    width: r.width / scale,
+                                    height: r.height / scale
+                                ).intersection(CGRect(origin: .zero, size: pixelSize))
+                                if inImage.width > 4 && inImage.height > 4 {
+                                    redactor.addRedaction(rect: inImage)
+                                }
+                            }
+                    )
+                    .onTapGesture(coordinateSpace: .local) { loc in
+                        guard redactor.editingMode == .remove else { return }
+                        let p = CGPoint(x: loc.x / scale, y: loc.y / scale)
+                        if let idx = redactor.redactionRects.firstIndex(where: { $0.contains(p) }) {
+                            redactor.removeRedaction(at: idx)
                         }
-                )
-                .onTapGesture(coordinateSpace: .local) { loc in
-                    guard redactor.editingMode == .remove else { return }
-                    let p = CGPoint(x: loc.x / scale, y: loc.y / scale)
-                    if let idx = redactor.redactionRects.firstIndex(where: { $0.contains(p) }) {
-                        redactor.removeRedaction(at: idx)
                     }
-                }
-                .onContinuousHover(coordinateSpace: .local) { phase in
-                    switch phase {
-                    case .active:
-                        switch redactor.editingMode {
-                        case .view: NSCursor.arrow.set()
-                        case .add: NSCursor.crosshair.set()
-                        case .remove: NSCursor.disappearingItem.set()
+                    .onContinuousHover(coordinateSpace: .local) { phase in
+                        switch phase {
+                        case .active:
+                            switch redactor.editingMode {
+                            case .view: NSCursor.arrow.set()
+                            case .add: NSCursor.crosshair.set()
+                            case .remove: NSCursor.disappearingItem.set()
+                            }
+                        case .ended:
+                            NSCursor.arrow.set()
                         }
-                    case .ended:
-                        NSCursor.arrow.set()
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipShape(.rect(cornerRadius: 16))
+                    .shadow(color: .black.opacity(0.10), radius: 22, y: 6)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .clipShape(.rect(cornerRadius: 16))
-                .shadow(color: .black.opacity(0.10), radius: 22, y: 6)
             }
             .padding(.horizontal, 18)
             .padding(.top, 84)
