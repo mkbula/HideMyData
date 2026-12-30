@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreText
 import Foundation
 import Vision
 
@@ -115,6 +116,20 @@ extension OCRPage {
 enum OCREngine {
     /// Set once a read has failed every retry, so a lasting fault does not slow down every page.
     private static var keepsFailing = false
+    private static var preparation: Task<Void, Never>?
+    private(set) static var isPrepared = false
+
+    /// macOS compiles Vision's text model the first time a new build of the app uses it, which can take
+    /// a minute or more. Doing that at launch means the first document does not have to wait for all of it.
+    static func prepare() async {
+        if preparation == nil {
+            preparation = Task {
+                if let sample = sampleImage() { _ = try? await recognize(sample) }
+                isPrepared = true
+            }
+        }
+        await preparation?.value
+    }
 
     static func recognize(_ image: CGImage) async throws -> OCRPage {
         do {
@@ -147,6 +162,20 @@ enum OCREngine {
                 attempt += 1
             }
         }
+    }
+
+    private static func sampleImage() -> CGImage? {
+        guard let ctx = CGContext(data: nil, width: 1224, height: 1584, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        ctx.setFillColor(CGColor(gray: 1, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: ctx.width, height: ctx.height))
+        let font = CTFontCreateWithName("Helvetica" as CFString, 24, nil)
+        for line in 0..<20 {
+            let text = NSAttributedString(string: "Sample line \(line) with a few words and 12345", attributes: [.init(kCTFontAttributeName as String): font])
+            ctx.textPosition = CGPoint(x: 100, y: 1400 - line * 60)
+            CTLineDraw(CTLineCreateWithAttributedString(text), ctx)
+        }
+        return ctx.makeImage()
     }
 
     /// Reads the page again in three overlapping bands. Vision sometimes skips a perfectly legible

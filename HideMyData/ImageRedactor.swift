@@ -30,6 +30,8 @@ final class ImageRedactor {
     private(set) var unreadableReason: String?
     /// Whether the user closed the warning about `unreadableReason`. Export still asks.
     var isWarningDismissed = false
+    /// What detection is doing right now.
+    private(set) var progress: String?
 
     var unreadableWarning: String? { unreadableReason }
 
@@ -151,6 +153,7 @@ final class ImageRedactor {
 
     func cancelDetection() {
         detectionGeneration += 1
+        progress = nil
         detectionTask?.cancel()
         detectionTask = nil
     }
@@ -167,6 +170,13 @@ final class ImageRedactor {
         unreadableReason = nil
         isWarningDismissed = false
         phase = .detecting
+        defer { if detectionGeneration == runID { progress = nil } }
+        if !OCREngine.isPrepared {
+            progress = "Getting text recognition ready. This can take a minute or two after an update…"
+            await OCREngine.prepare()
+            guard isCurrentRun(runID) else { return }
+        }
+        progress = "Checking the image…"
 
         var frame = PageFrame(bounds: CGRect(origin: .zero, size: pixelSize), rotation: 0)
         var ocr: OCRPage

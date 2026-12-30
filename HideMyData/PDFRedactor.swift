@@ -67,6 +67,10 @@ final class PDFRedactor {
     private(set) var unreadablePages: [Int] = []
     /// Whether the user closed the warning about `unreadablePages`. Export still asks.
     var isWarningDismissed = false
+    /// What detection is doing right now.
+    private(set) var progress: String?
+    /// How much of the document is done, from 0 to 1. Nil while that is not known.
+    private(set) var progressFraction: Double?
 
     /// A request to scroll the viewer to a page. Each request is new, so asking for the same page twice works.
     struct PageJump: Equatable {
@@ -190,8 +194,14 @@ final class PDFRedactor {
 
     func cancelDetection() {
         detectionGeneration += 1
+        endProgress()
         detectionTask?.cancel()
         detectionTask = nil
+    }
+
+    private func endProgress() {
+        progress = nil
+        progressFraction = nil
     }
 
     private func isCurrentRun(_ runID: Int) -> Bool {
@@ -204,19 +214,33 @@ final class PDFRedactor {
         let runID = detectionGeneration
         clearRedactions(silently: true)
         phase = .detecting
+        defer { if detectionGeneration == runID { endProgress() } }
+        if !OCREngine.isPrepared {
+            progress = "Getting text recognition ready. This can take a minute or two after an update…"
+            await OCREngine.prepare()
+        }
 
         var tracer = IdentifierTracer()
         var readings: [PageReading] = []
         var people: [String] = []
 
+        // OCR and the model use different hardware, so the next page is read while this one is checked.
+        var nextReading: Task<PageReading, Never>?
+        defer { nextReading?.cancel() }
+
         for pageIndex in 0..<doc.pageCount {
             guard isCurrentRun(runID) else { return }
+            progress = "Checking page \(pageIndex + 1) of \(doc.pageCount)…"
+            progressFraction = Double(pageIndex) / Double(doc.pageCount)
             guard let page = doc.page(at: pageIndex) else {
                 unreadablePages.append(pageIndex + 1)
+                nextReading = nil
                 continue
             }
-            let reading = await read(page)
+            let reading: PageReading
+            if let started = nextReading { reading = await started.value } else { reading = await read(page) }
             guard isCurrentRun(runID) else { return }
+            nextReading = doc.page(at: pageIndex + 1).map { next in Task { await read(next) } }
             if !reading.isComplete { unreadablePages.append(pageIndex + 1) }
             readings.append(reading)
 
