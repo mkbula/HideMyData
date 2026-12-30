@@ -148,6 +148,40 @@ targets:
           CODE_SIGN_IDENTITY[sdk=macosx*]: Apple Development
           DEVELOPMENT_TEAM: 834CMTRWP6
 
+  HideMyDataTests:
+    type: bundle.unit-test
+    platform: macOS
+    deploymentTarget: "26.0"
+    # No host app: the sources are compiled in, so tests never touch the installed app's sandbox container.
+    sources:
+      - path: HideMyDataTests
+      - path: HideMyData
+        excludes:
+          - .DS_Store
+          - Assets.xcassets
+          - HideMyData.entitlements
+          - HideMyDataApp.swift
+          - ContentView.swift
+          - PDFKitView.swift
+          - RecentsStore.swift
+          - UpdaterModel.swift
+          - Models
+          - Views
+    dependencies:
+      - package: OpenMedKit
+        product: OpenMedKit
+      - package: mlx-swift
+        product: MLX
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: com.maciejbula.hidemydata.tests
+        SDKROOT: macosx
+        SWIFT_APPROACHABLE_CONCURRENCY: YES
+        SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
+        SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY: YES
+        SWIFT_VERSION: "6.0"
+
 schemes:
   HideMyData:
     build:
@@ -157,6 +191,8 @@ schemes:
       config: Debug
     test:
       config: Debug
+      targets:
+        - HideMyDataTests
       gatherCoverageData: false
     profile:
       config: Release

@@ -18,10 +18,12 @@ nonisolated enum PatternMatcher {
         let patterns: [Spec]
     }
 
+    private final class BundleToken {}
+
     private static let patterns: [Pattern] = loadPatterns()
 
     private static func loadPatterns() -> [Pattern] {
-        guard let url = Bundle.main.url(forResource: "patterns", withExtension: "json"),
+        guard let url = Bundle(for: BundleToken.self).url(forResource: "patterns", withExtension: "json"),
               let data = try? Data(contentsOf: url),
               let manifest = try? JSONDecoder().decode(Manifest.self, from: data)
         else {

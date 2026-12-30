@@ -44,6 +44,17 @@ open HideMyData.xcodeproj
 
 On first launch, you will be prompted to download the model (~1.5 GB) from Hugging Face into `~/Library/Application Support/HideMyData/ModelCache/`.
 
+## Test
+
+The tests draw dummy forms, redact and export them, then check the exported pixels and read the result back with OCR. Everything in the forms is invented; never add real documents.
+
+```bash
+TEST_RUNNER_HMD_MODEL_CACHE=/path/to/ModelCache xcodebuild -project HideMyData.xcodeproj -scheme HideMyData \
+  CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= test
+```
+
+Without the model, the end-to-end tests are skipped and only the rule tests run.
+
 ## Tech Stack
 
 Swift 6, SwiftUI, MLX-Swift, Apple Vision, PDFKit, OpenMedKit
