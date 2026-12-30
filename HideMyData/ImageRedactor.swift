@@ -36,6 +36,7 @@ final class ImageRedactor {
     private var sourceImageProperties: [CFString: Any]?
     private var detectionTask: Task<Void, Never>?
     private var detectionGeneration = 0
+    private static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
 
     var statusText: String {
         switch phase {
@@ -105,8 +106,7 @@ final class ImageRedactor {
             return cg
         }
         let ci = CIImage(cgImage: cg).oriented(orientation)
-        let ctx = CIContext(options: [.useSoftwareRenderer: false])
-        return ctx.createCGImage(ci, from: ci.extent)
+        return Self.ciContext.createCGImage(ci, from: ci.extent)
     }
 
     private func ingest(cg: CGImage, sourceURL: URL, uti: UTType, properties: [CFString: Any]?) {
@@ -159,7 +159,7 @@ final class ImageRedactor {
         !Task.isCancelled && detectionGeneration == runID
     }
 
-    private func runDetection(using detector: PIIDetector) async {
+    func runDetection(using detector: PIIDetector) async {
         guard let cg = image else { return }
         detectionGeneration += 1
         let runID = detectionGeneration
@@ -168,40 +168,113 @@ final class ImageRedactor {
         isWarningDismissed = false
         phase = .detecting
 
-        guard let ocr = try? await OCREngine.recognize(cg) else {
+        var frame = PageFrame(bounds: CGRect(origin: .zero, size: pixelSize), rotation: 0)
+        var ocr: OCRPage
+        do {
+            ocr = try await OCREngine.recognize(cg)
+        } catch is CancellationError {
+            return
+        } catch {
             guard isCurrentRun(runID) else { return }
             unreadableReason = "This image couldn't be read"
             phase = .failed("OCR failed")
             return
         }
         guard isCurrentRun(runID) else { return }
+
+        var workingImage = cg
+        let readable = frame.uprighted(for: ocr.directions(imageSize: pixelSize))
+        if readable.rotation != frame.rotation {
+            if let turned = readable.upright(cg) {
+                do {
+                    ocr = try await OCREngine.recognize(turned)
+                    frame = readable
+                    workingImage = turned
+                } catch is CancellationError {
+                    return
+                } catch {
+                    unreadableReason = "Part of this image couldn't be read"
+                }
+            } else {
+                unreadableReason = "Part of this image couldn't be read"
+            }
+        }
+        guard isCurrentRun(runID) else { return }
+
         if ocr.combinedText.isEmpty {
             if OCREngine.hasInk(cg) { unreadableReason = "No text could be read in this image" }
             phase = .redacted(spanCount: 0, rectCount: 0)
             return
         }
 
-        let (modelInput, offsetMap) = OCRNormalizer.normalize(ocr.combinedText)
-        let originalCount = ocr.combinedText.count
-
-        let result = await detector.detect(modelInput)
+        var ocrPages = [ocr]
+        do {
+            ocrPages += try await OCREngine.recognizeBands(workingImage)
+        } catch is CancellationError {
+            return
+        } catch {
+            unreadableReason = "Part of this image couldn't be read"
+        }
         guard isCurrentRun(runID) else { return }
-        switch result {
-        case .failure(let err):
+
+        let runs = ocrPages.flatMap(\.runs)
+        var tracer = IdentifierTracer()
+        var names = NameFinder(documentRuns: runs)
+        let spanResult: (count: Int, people: [String])
+        do {
+            spanResult = try await detectSpans(in: ocrPages, frame: frame, using: detector, tracer: &tracer, runID: runID)
+        } catch is CancellationError {
+            return
+        } catch {
+            guard isCurrentRun(runID) else { return }
             unreadableReason = "Detection failed before this image could be checked"
-            phase = .failed("Inference error: \(err.localizedDescription)")
-        case .success(let spans):
+            phase = .failed("Inference error: \(error.localizedDescription)")
+            return
+        }
+        guard isCurrentRun(runID) else { return }
+
+        spanResult.people.forEach { names.confirm($0) }
+        var found = RunScanner.rects(in: runs, tracer: &tracer) + names.captionedRects(in: runs)
+        found += tracer.rects(in: runs + TextRun.joiningSplitDigits(runs)) + names.tracedRects(in: runs)
+        for rect in found.map({ pixelRect(fromDisplay: $0, in: frame) })
+            where !redactionRects.contains(where: { $0.insetBy(dx: -1, dy: -1).contains(rect) }) {
+            redactionRects.append(rect)
+        }
+        phase = .redacted(spanCount: spanResult.count, rectCount: redactionRects.count)
+    }
+
+    private func detectSpans(
+        in ocrPages: [OCRPage], frame: PageFrame, using detector: PIIDetector,
+        tracer: inout IdentifierTracer, runID: Int
+    ) async throws -> (count: Int, people: [String]) {
+        var covered: [(text: String, rect: CGRect)] = []
+        var totalSpans = 0
+        var people: [String] = []
+        for ocrPage in ocrPages {
+            let fresh = ocrPage.lines(notCoveredBy: covered) { frame.pageRect(fromDisplay: $0) }
+            guard !fresh.combinedText.isEmpty else { continue }
+            covered += fresh.runs.map { ($0.text, frame.pageRect(fromDisplay: $0.box)) }
+            let input = OCRNormalizer.normalize(fresh.combinedText)
+            guard isCurrentRun(runID) else { throw CancellationError() }
+            let result = await detector.detect(input.text)
+            guard isCurrentRun(runID) else { throw CancellationError() }
+            let spans = try result.get()
+            totalSpans += spans.count
             for span in spans {
+                tracer.confirm(span)
+                if span.isConfidentName { people.append(span.text) }
                 let (origStart, origEnd) = OCRNormalizer.translateRange(
-                    start: span.start, end: span.end, map: offsetMap, originalCount: originalCount
+                    start: span.start, end: span.end, map: input.offsetMap, originalCount: fresh.combinedText.count
                 )
-                let normRects = ocr.normalizedBoxes(start: origStart, end: origEnd)
-                for norm in normRects {
-                    redactionRects.append(pixelRect(fromNormalized: norm))
+                for norm in fresh.normalizedBoxes(start: origStart, end: origEnd) {
+                    let rect = pixelRect(fromDisplay: OCRPage.padded(norm), in: frame)
+                    if !redactionRects.contains(where: { $0.insetBy(dx: -1, dy: -1).contains(rect) }) {
+                        redactionRects.append(rect)
+                    }
                 }
             }
-            phase = .redacted(spanCount: spans.count, rectCount: redactionRects.count)
         }
+        return (totalSpans, people)
     }
 
     func clearRedactions() {
@@ -233,12 +306,9 @@ final class ImageRedactor {
 
     // MARK: - Helpers
 
-    private func pixelRect(fromNormalized norm: CGRect) -> CGRect {
-        let w = CGFloat(image?.width ?? 0)
-        let h = CGFloat(image?.height ?? 0)
-        let x = norm.minX * w
-        let y = (1 - norm.maxY) * h
-        return CGRect(x: x, y: y, width: norm.width * w, height: norm.height * h)
+    private func pixelRect(fromDisplay norm: CGRect, in frame: PageFrame) -> CGRect {
+        let p = frame.pageRect(fromDisplay: norm)
+        return CGRect(x: p.minX, y: pixelSize.height - p.maxY, width: p.width, height: p.height)
     }
 
     private func writeRedacted(to url: URL, uti: UTType, options: ExportOptions) -> Bool {
@@ -310,8 +380,7 @@ final class ImageRedactor {
         blur.inputImage = sharpCI
         blur.radius = Float(min(sharp.width, sharp.height)) * 0.02
         guard let blurredCI = blur.outputImage?.cropped(to: sharpCI.extent) else { return nil }
-        let ciContext = CIContext(options: [.useSoftwareRenderer: false])
-        return ciContext.createCGImage(blurredCI, from: blurredCI.extent)
+        return Self.ciContext.createCGImage(blurredCI, from: blurredCI.extent)
     }
 
     private func suggestedSaveName(uti: UTType) -> String {

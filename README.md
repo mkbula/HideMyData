@@ -25,6 +25,7 @@ https://github.com/user-attachments/assets/353899ca-3810-4fbc-9cbf-45bdf50ec30d
 - **OCR** — Apple Vision handles scanned PDFs, images, and rescues PDFs whose embedded fonts hide text from selection
 - **AI detection** — OpenAI `privacy-filter` (MLX 8-bit) catches names, emails, phones, addresses, dates, IDs in context
 - **Manually maintained regex** — IBAN, SSN, EIN, US phone and ZIP+4, personal identifiers, MAC, IPv4/v6, JWT, API keys, crypto wallets and more to come
+- **Position-aware rules** — finds values from the label printed next to them, then hides every other copy in the document
 - **Two redaction styles** — solid black or frosted glass blur
 - **Manual editing** — add or remove redaction rectangles by hand before saving
 - **Permanent on save** — pages are rasterized and rebuilt - the original text and glyphs are gone, not just hidden

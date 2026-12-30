@@ -10,10 +10,13 @@ struct OCRLine {
 struct OCRPage {
     let lines: [OCRLine]
     let combinedText: String
+    /// The part of the page this was read from, as fractions of the page from the bottom left.
+    let region: CGRect
     private let lineStartOffsets: [Int]  // char offset in combinedText where each line starts
 
-    init(lines: [OCRLine]) {
+    init(lines: [OCRLine], region: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1)) {
         self.lines = lines
+        self.region = region
         var combined = ""
         var starts: [Int] = []
         for (i, line) in lines.enumerated() {
@@ -40,10 +43,72 @@ struct OCRPage {
             let s = line.text.index(line.text.startIndex, offsetBy: localStartOffset)
             let e = line.text.index(line.text.startIndex, offsetBy: localEndOffset)
             if let region = line.candidate.boundingBox(for: s..<e) {
-                rects.append(region.boundingBox.cgRect)
+                rects.append(onPage(region.boundingBox.cgRect))
             }
         }
         return rects
+    }
+
+    private func onPage(_ r: CGRect) -> CGRect {
+        CGRect(x: region.minX + r.minX * region.width, y: region.minY + r.minY * region.height, width: r.width * region.width, height: r.height * region.height)
+    }
+}
+
+extension OCRPage {
+    /// Vision's boxes hug the glyphs and can clip the first or last one, so grow them a little.
+    static func padded(_ rect: CGRect) -> CGRect {
+        rect.insetBy(dx: -rect.height * 0.35, dy: -rect.height * 0.12)
+    }
+
+    var runs: [TextRun] {
+        var start = 0
+        return lines.map { line in
+            let lineStart = start
+            let count = line.text.count
+            start += count + 1
+            let box = normalizedBoxes(start: lineStart, end: lineStart + count).first ?? .zero
+            return TextRun(text: line.text, box: box) { range in
+                guard range.lowerBound >= 0, range.upperBound <= count else { return nil }
+                return self.normalizedBoxes(start: lineStart + range.lowerBound, end: lineStart + range.upperBound).first.map(Self.padded)
+            }
+        }
+    }
+
+    /// Which way each longer line runs, from its first letter to its last, for an image of the given size.
+    func directions(imageSize: CGSize) -> [CGVector] {
+        lines.filter { $0.text.count >= 5 }.compactMap { line in
+            guard let region = line.candidate.boundingBox(for: line.text.startIndex..<line.text.endIndex) else { return nil }
+            return CGVector(
+                dx: (region.topRight.x - region.topLeft.x) * imageSize.width,
+                dy: (region.topRight.y - region.topLeft.y) * imageSize.height
+            )
+        }
+    }
+
+    /// The lines whose text is not already covered at the same place on the page.
+    func lines(notCoveredBy covered: [(text: String, rect: CGRect)], toPageRect: (CGRect) -> CGRect) -> OCRPage {
+        var kept: [OCRLine] = []
+        var offset = 0
+        for line in lines {
+            let count = line.text.count
+            let box = normalizedBoxes(start: offset, end: offset + count).first ?? .zero
+            offset += count + 1
+            let squashed = Self.squash(line.text)
+            guard !squashed.isEmpty else { continue }
+            let pageRect = toPageRect(box)
+            let nearby = covered
+                .filter { $0.rect.insetBy(dx: -6, dy: -6).intersects(pageRect) }
+                .sorted { $0.rect.minX < $1.rect.minX }
+            let nearbyText = Self.squash(nearby.map(\.text).joined(separator: " "))
+            if !nearbyText.contains(squashed) {
+                kept.append(line)
+            }
+        }
+        return OCRPage(lines: kept, region: region)
+    }
+
+    private static func squash(_ text: String) -> String {
+        text.lowercased().filter { $0.isLetter || $0.isNumber }
     }
 }
 
@@ -82,6 +147,30 @@ enum OCREngine {
                 attempt += 1
             }
         }
+    }
+
+    /// Reads the page again in three overlapping bands. Vision sometimes skips a perfectly legible
+    /// number on a full page and finds it in a smaller crop.
+    static func recognizeBands(_ image: CGImage) async throws -> [OCRPage] {
+        let overlap: CGFloat = 0.05
+        let bounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+        var parts: [(image: CGImage, region: CGRect)] = []
+        for band in 0..<3 {
+            let bottom = max(0, CGFloat(band) / 3 - overlap)
+            let top = min(1, CGFloat(band + 1) / 3 + overlap)
+            let height = CGFloat(image.height)
+            let rawCrop = CGRect(x: 0, y: (1 - top) * height, width: CGFloat(image.width), height: (top - bottom) * height).integral
+            let crop = rawCrop.intersection(bounds)
+            guard !crop.isEmpty, let part = image.cropping(to: crop) else {
+                throw HMDError.message("Could not crop image band for OCR")
+            }
+            parts.append((part, CGRect(x: 0, y: 1 - crop.maxY / height, width: 1, height: crop.height / height)))
+        }
+        async let top = recognize(parts[2].image)
+        async let middle = recognize(parts[1].image)
+        async let bottom = recognize(parts[0].image)
+        let read = try await [bottom, middle, top]
+        return zip(read, parts).map { OCRPage(lines: $0.lines, region: $1.region) }
     }
 
     private static func perform(on image: CGImage, cpuOnly: Bool) async throws -> OCRPage {
